@@ -3,8 +3,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   AudioLines,
   Check,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
   Clock,
   Copy,
@@ -14,6 +17,7 @@ import {
   FileDown,
   FileText,
   Film,
+  Image as ImageIcon,
   Languages,
   Loader2,
   Music,
@@ -98,6 +102,7 @@ export function StudioWorkbench({
   const [downloadingPreset, setDownloadingPreset] = useState<string | null>(null);
   const [playingPreview, setPlayingPreview] = useState(false);
   const [previewBuffering, setPreviewBuffering] = useState(false);
+  const [selectedImageIndex, setSelectedImageIndex] = useState(0);
 
   // Text extraction state
   const [extractMode, setExtractMode] = useState<ExtractMode>("auto");
@@ -123,7 +128,7 @@ export function StudioWorkbench({
   const detectedPlatform = useMemo(() => detectPlatformFromUrl(url), [url]);
   const placeholderText = focusPlatform
     ? PLATFORM_META[focusPlatform].placeholder
-    : "Paste YouTube, Instagram Reel, TikTok, Facebook, or X video link...";
+    : "Paste YouTube, Instagram post/reel, TikTok, Facebook, or X link...";
 
   const isVisualRtl = useMemo(() => isLikelyRtl(visualText), [visualText]);
   const isAudioRtl = useMemo(() => isLikelyRtl(audioText), [audioText]);
@@ -184,6 +189,7 @@ export function StudioWorkbench({
         setInspectData(null);
         setPlayingPreview(false);
         setPreviewBuffering(false);
+        setSelectedImageIndex(0);
         const res = await fetch("/api/inspect", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -191,7 +197,7 @@ export function StudioWorkbench({
         });
         const data = await readJsonResponse<InspectResponse>(
           res,
-          "Unable to inspect this video link"
+          "Unable to inspect this media link"
         );
         setInspectData(data);
       } else {
@@ -241,11 +247,13 @@ export function StudioWorkbench({
     return basicMatch?.[1]?.trim() || fallback;
   }
 
-  async function triggerDownload(preset: string, ext = "mp4") {
+  async function triggerDownload(preset: string, ext = "mp4", index?: number) {
     if (!inspectData || downloadingPreset) return;
     setError(null);
-    setDownloadingPreset(preset);
-    const downloadUrl = `${DIRECT_BACKEND_URL}/api/download?url=${encodeURIComponent(inspectData.url)}&preset=${encodeURIComponent(preset)}`;
+    const busyKey = index !== undefined ? `${preset}:${index}` : preset;
+    setDownloadingPreset(busyKey);
+    const indexQuery = index !== undefined ? `&index=${index}` : "";
+    const downloadUrl = `${DIRECT_BACKEND_URL}/api/download?url=${encodeURIComponent(inspectData.url)}&preset=${encodeURIComponent(preset)}${indexQuery}`;
 
     try {
       const res = await fetch(downloadUrl);
@@ -361,7 +369,7 @@ export function StudioWorkbench({
             }`}
           >
             <Download className="h-4 w-4" />
-            Download Video / MP3
+            Download Video / Image
           </button>
           <button
             type="button"
@@ -449,7 +457,7 @@ export function StudioWorkbench({
               ) : activeTab === "download" ? (
                 <>
                   <Download className="h-4 w-4" />
-                  Get Video
+                  Get Media
                 </>
               ) : (
                 <>
@@ -569,15 +577,61 @@ export function StudioWorkbench({
         {activeTab === "download" && inspectData && (() => {
           const videoFormats = inspectData.formats.filter((f) => f.kind === "video");
           const audioFormats = inspectData.formats.filter((f) => f.kind === "audio");
+          const imageItems = inspectData.images || [];
+          const isImagePost =
+            (inspectData.media_type === "image" || inspectData.media_type === "carousel") &&
+            imageItems.length > 0;
+          const safeSelectedIdx =
+            imageItems.length > 0 ? Math.min(selectedImageIndex, imageItems.length - 1) : 0;
+          const activeImage = imageItems[safeSelectedIdx];
           const durationLabel = formatDuration(inspectData.duration_seconds);
 
           return (
             <div className="mt-6 rounded-2xl border border-white/10 bg-[#090d16]/90 p-4 sm:p-5">
               <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
-                {/* Left Column: Playable Video Preview + Metadata */}
+                {/* Left Column: Playable Video or Image/Carousel Preview + Metadata */}
                 <div className="space-y-3 lg:col-span-5">
                   <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/10 bg-black shadow-lg">
-                    {inspectData.platform === "youtube" && inspectData.id ? (
+                    {isImagePost && activeImage ? (
+                      <div className="relative h-full w-full bg-black">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          key={`${inspectData.url}-${activeImage.index}`}
+                          src={`${DIRECT_BACKEND_URL}/api/preview?url=${encodeURIComponent(inspectData.url)}&index=${activeImage.index}`}
+                          alt={`${inspectData.title} — ${activeImage.label}`}
+                          className="h-full w-full object-contain"
+                        />
+                        {imageItems.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label="Previous image"
+                              onClick={() =>
+                                setSelectedImageIndex(
+                                  (safeSelectedIdx - 1 + imageItems.length) % imageItems.length
+                                )
+                              }
+                              className="absolute left-2 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white transition hover:bg-black/85"
+                            >
+                              <ChevronLeft className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Next image"
+                              onClick={() =>
+                                setSelectedImageIndex((safeSelectedIdx + 1) % imageItems.length)
+                              }
+                              className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full border border-white/20 bg-black/65 text-white transition hover:bg-black/85"
+                            >
+                              <ChevronRight className="h-4 w-4" />
+                            </button>
+                            <span className="absolute bottom-2 right-2 rounded-md border border-white/15 bg-black/75 px-2 py-0.5 font-mono text-[11px] font-semibold text-white">
+                              {safeSelectedIdx + 1} / {imageItems.length}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    ) : inspectData.platform === "youtube" && inspectData.id ? (
                       <iframe
                         key={inspectData.id}
                         src={`https://www.youtube.com/embed/${encodeURIComponent(inspectData.id)}?rel=0`}
@@ -644,6 +698,34 @@ export function StudioWorkbench({
                     )}
                   </div>
 
+                  {isImagePost && imageItems.length > 1 && (
+                    <div className="flex gap-2 overflow-x-auto pb-1">
+                      {imageItems.map((img) => {
+                        const isSelected = img.index === safeSelectedIdx;
+                        return (
+                          <button
+                            key={img.index}
+                            type="button"
+                            onClick={() => setSelectedImageIndex(img.index)}
+                            aria-label={`Select ${img.label}`}
+                            className={`relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border transition ${
+                              isSelected
+                                ? "border-amber-400 ring-2 ring-amber-400/30"
+                                : "border-white/15 opacity-70 hover:opacity-100"
+                            }`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={`${DIRECT_BACKEND_URL}/api/preview?url=${encodeURIComponent(inspectData.url)}&index=${img.index}`}
+                              alt={img.label}
+                              className="h-full w-full object-cover"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
@@ -651,6 +733,14 @@ export function StudioWorkbench({
                       >
                         {PLATFORM_META[inspectData.platform].shortName}
                       </span>
+                      {isImagePost && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-300">
+                          <ImageIcon className="h-3 w-3" />
+                          {imageItems.length > 1
+                            ? `Carousel · ${imageItems.length} Photos`
+                            : "Image Post"}
+                        </span>
+                      )}
                       {inspectData.is_short_form && (
                         <span className="rounded-md border border-indigo-400/30 bg-indigo-500/10 px-2 py-0.5 text-xs font-medium text-indigo-300">
                           Short-form
@@ -672,14 +762,16 @@ export function StudioWorkbench({
                       <p className="text-xs text-slate-400">Creator: {inspectData.author}</p>
                     )}
 
-                    {inspectData.is_short_form && (
+                    {(inspectData.is_short_form || isImagePost) && (
                       <button
                         type="button"
                         onClick={() => setActiveTab("extract")}
                         className="inline-flex items-center gap-1.5 pt-1 text-xs font-semibold text-indigo-300 hover:text-indigo-200"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
-                        Extract text / speech from this clip &rarr;
+                        {isImagePost
+                          ? "Extract text / quotes from this post →"
+                          : "Extract text / speech from this clip →"}
                       </button>
                     )}
                   </div>
@@ -687,6 +779,121 @@ export function StudioWorkbench({
 
                 {/* Right Column: Clean Quality & Size Table */}
                 <div className="space-y-4 lg:col-span-7">
+                  {isImagePost && (
+                    <div className="overflow-hidden rounded-xl border border-white/10 bg-[#0d1320]/90">
+                      <div className="flex items-center justify-between border-b border-white/10 bg-white/[0.02] px-4 py-2.5">
+                        <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-amber-500/20 text-amber-300">
+                            <ImageIcon className="h-3.5 w-3.5" />
+                          </span>
+                          {imageItems.length > 1 ? `Images (${imageItems.length})` : "Image"}
+                        </div>
+                        <span className="text-[11px] text-slate-400">Original Quality</span>
+                      </div>
+
+                      <div className="divide-y divide-white/5">
+                        {imageItems.length > 1 && (() => {
+                          const isZipBusy = downloadingPreset === "images_zip";
+                          const isOtherBusy =
+                            downloadingPreset !== null && downloadingPreset !== "images_zip";
+                          return (
+                            <div className="flex items-center justify-between gap-3 bg-amber-500/[0.06] px-4 py-3">
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-400 px-2 py-0.5 text-[11px] font-bold uppercase text-slate-950">
+                                  <Archive className="h-3 w-3" />
+                                  ZIP
+                                </span>
+                                <span className="text-sm font-semibold text-white">
+                                  Download All Photos ({imageItems.length})
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={isZipBusy || isOtherBusy}
+                                onClick={() => triggerDownload("images_zip", "zip")}
+                                className="inline-flex min-w-[6.75rem] items-center justify-center gap-1.5 rounded-lg border border-amber-400/60 bg-amber-400/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-400 hover:text-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {isZipBusy ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    Zipping...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Download className="h-3.5 w-3.5" />
+                                    Download All
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })()}
+
+                        {imageItems.map((img) => {
+                          const busyKey = `image:${img.index}`;
+                          const isBusy = downloadingPreset === busyKey;
+                          const isOtherBusy =
+                            downloadingPreset !== null && downloadingPreset !== busyKey;
+                          const isActive = img.index === safeSelectedIdx;
+                          return (
+                            <div
+                              key={img.index}
+                              onClick={() => setSelectedImageIndex(img.index)}
+                              className={`flex cursor-pointer items-center justify-between gap-3 px-4 py-2.5 transition ${
+                                isActive ? "bg-white/[0.04]" : "hover:bg-white/[0.03]"
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <span className="shrink-0 rounded-md bg-amber-400 px-2 py-0.5 text-[11px] font-bold uppercase text-slate-950">
+                                  {img.ext}
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-semibold text-white">
+                                    {img.label}
+                                  </span>
+                                  {img.width && img.height && (
+                                    <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300">
+                                      {img.width}&times;{img.height}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex shrink-0 items-center gap-4">
+                                <span className="min-w-[4.5rem] text-right font-mono text-xs font-medium tabular-nums text-slate-300 sm:text-sm">
+                                  {img.filesize_mb ? `${img.filesize_mb} MB` : "—"}
+                                </span>
+
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isOtherBusy}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    triggerDownload("image", img.ext, img.index);
+                                  }}
+                                  className="inline-flex min-w-[6.75rem] items-center justify-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500 hover:text-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {isBusy ? (
+                                    <>
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      Saving...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Download className="h-3.5 w-3.5" />
+                                      Download
+                                      <Zap className="h-3 w-3 opacity-80" />
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {videoFormats.length > 0 && (
                     <div className="overflow-hidden rounded-xl border border-white/10 bg-[#0d1320]/90">
                       <div className="flex items-center justify-between border-b border-white/10 bg-white/[0.02] px-4 py-2.5">

@@ -12,6 +12,8 @@ export type OutputLanguage =
   | "ar"
   | "es";
 
+export type MediaType = "video" | "image" | "carousel";
+
 export interface MediaFormat {
   format_id: string;
   label: string;
@@ -23,6 +25,16 @@ export interface MediaFormat {
   has_audio: boolean;
 }
 
+export interface ImageMediaItem {
+  index: number;
+  url: string;
+  label: string;
+  ext: string;
+  width?: number | null;
+  height?: number | null;
+  filesize_mb?: number | null;
+}
+
 export interface InspectResponse {
   platform: Platform;
   url: string;
@@ -32,6 +44,8 @@ export interface InspectResponse {
   duration_seconds?: number | null;
   thumbnail?: string | null;
   is_short_form: boolean;
+  media_type?: MediaType;
+  images?: ImageMediaItem[];
   formats: MediaFormat[];
 }
 

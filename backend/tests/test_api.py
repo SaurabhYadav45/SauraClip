@@ -6,9 +6,9 @@ from fastapi import HTTPException
 from PIL import Image
 from starlette.requests import Request
 
-from app.main import capabilities, health
-from app.models import ExtractMode, Platform
-from app.services import extract_service, media_service
+from app.main import app, capabilities, health
+from app.models import ExtractMode, MediaType, Platform
+from app.services import extract_service, image_service, media_service
 from app.services.extract_service import (
     _format_provider_error,
     build_x_share_url,
@@ -579,3 +579,283 @@ def test_download_for_extraction_decouples_subtitles_from_video(tmp_path: Path, 
     assert len(video_dl_calls) == 1
     assert not video_dl_calls[0].get("writesubtitles")
     assert not video_dl_calls[0].get("writeautomaticsub")
+
+
+def test_inspect_video_falls_back_to_image_post_and_carousel(monkeypatch):
+    class FailingYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url: str, download: bool = False):
+            raise media_service.yt_dlp.utils.DownloadError("There is no video in this post")
+
+    monkeypatch.setattr(media_service.yt_dlp, "YoutubeDL", FailingYDL)
+    monkeypatch.setattr(
+        media_service,
+        "extract_post_images",
+        lambda url, platform=None, ydl_info=None, hydrate_sizes=True: image_service.PostImageResult(
+            images=[
+                image_service.ExtractedImage(
+                    url="https://cdn.example.com/photo_1.jpg",
+                    ext="jpg",
+                    width=1080,
+                    height=1350,
+                    filesize_bytes=1_572_864,
+                )
+            ],
+            title="Poetry Card",
+            author="poet_handle",
+            post_id="CxyzPost1",
+        ),
+    )
+
+    resp = media_service.inspect_video("https://www.instagram.com/p/CxyzPost1/")
+    assert resp.media_type == MediaType.IMAGE
+    assert resp.title == "Poetry Card"
+    assert resp.author == "poet_handle"
+    assert resp.formats == []
+    assert len(resp.images) == 1
+    assert resp.images[0].label == "Original Image"
+    assert resp.images[0].filesize_mb == 1.5
+    assert resp.thumbnail == "https://cdn.example.com/photo_1.jpg"
+
+
+def test_inspect_tiktok_slideshow_keeps_audio_and_carousel_without_fake_mp4(monkeypatch):
+    class AudioOnlyYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url: str, download: bool = False):
+            return {
+                "id": "7300000000",
+                "title": "TikTok Photo Slideshow",
+                "uploader": "creator123",
+                "duration": 18.0,
+                "formats": [
+                    {
+                        "format_id": "aud-mp3",
+                        "ext": "mp3",
+                        "vcodec": "none",
+                        "acodec": "mp3",
+                        "protocol": "https",
+                        "filesize": 432000,
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(media_service.yt_dlp, "YoutubeDL", AudioOnlyYDL)
+    monkeypatch.setattr(
+        media_service,
+        "extract_post_images",
+        lambda url, platform=None, ydl_info=None, hydrate_sizes=True: image_service.PostImageResult(
+            images=[
+                image_service.ExtractedImage(url="https://p16.tiktokcdn.com/s1.webp", ext="webp"),
+                image_service.ExtractedImage(url="https://p16.tiktokcdn.com/s2.webp", ext="webp"),
+            ],
+            title="TikTok Photo Slideshow",
+            author="creator123",
+            post_id="7300000000",
+        ),
+    )
+
+    resp = media_service.inspect_video("https://www.tiktok.com/@creator123/photo/7300000000")
+    assert resp.media_type == MediaType.CAROUSEL
+    assert len(resp.images) == 2
+    assert [img.label for img in resp.images] == ["Photo 1", "Photo 2"]
+    assert all(fmt.kind == "audio" for fmt in resp.formats)
+    assert [fmt.format_id for fmt in resp.formats] == ["mp3"]
+
+
+def test_instagram_embed_parser_and_gallery_dl_filtering(monkeypatch):
+    embed_html = (
+        '<html><head><meta property="og:description" content="Carousel caption" /></head><body>'
+        '<script>{"shortcode_media":{"edge_sidecar_to_children":{"edges":['
+        '{"node":{"is_video":false,"display_url":"https://scontent.cdninstagram.com/slide1.jpg","dimensions":{"width":1080,"height":1350}}},'
+        '{"node":{"is_video":true,"display_url":"https://scontent.cdninstagram.com/video_poster.jpg"}},'
+        '{"node":{"is_video":false,"display_url":"https://scontent.cdninstagram.com/slide2.jpg","dimensions":{"width":1080,"height":1080}}}'
+        ']}}}</script>'
+        '<img src="https://scontent.cdninstagram.com/s150x150/avatar.jpg" />'
+        "</body></html>"
+    )
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, n: int = -1):
+            return self.body
+
+    monkeypatch.setattr(
+        image_service.urllib.request,
+        "urlopen",
+        lambda req, timeout=10: FakeResp(embed_html.encode("utf-8")),
+    )
+
+    imgs, meta = image_service._fetch_instagram_embed_media("https://www.instagram.com/p/CxyzCarousel/")
+    assert [img.url for img in imgs] == [
+        "https://scontent.cdninstagram.com/slide1.jpg",
+        "https://scontent.cdninstagram.com/slide2.jpg",
+    ]
+    assert imgs[0].width == 1080 and imgs[0].height == 1350
+    assert meta["post_id"] == "CxyzCarousel"
+    assert meta["description"] == "Carousel caption"
+
+    class FakeDataJob:
+        def __init__(self, url, file=None, resolve=2):
+            self.data = [
+                (image_service.Message.Directory, "", {"username": "x_author", "content": "Mixed tweet"}),
+                (image_service.Message.Url, "https://pbs.twimg.com/media/ABC123?format=jpg&name=small", {"extension": "jpg", "width": 1200, "height": 900}),
+                (image_service.Message.Url, "https://video.twimg.com/ext_tw_video/123/vid.mp4", {"extension": "mp4"}),
+            ]
+
+        def run(self):
+            return 0
+
+    monkeypatch.setattr(image_service.gdl_job, "DataJob", FakeDataJob)
+    gdl_imgs, gdl_meta = image_service._extract_with_gallery_dl("https://x.com/x_author/status/999")
+    assert len(gdl_imgs) == 1
+    assert "name=orig" in gdl_imgs[0].url
+    assert gdl_meta["uploader"] == "x_author"
+
+
+def test_download_image_post_single_zip_and_preview(tmp_path: Path, monkeypatch):
+    import io
+    import zipfile
+    from fastapi.testclient import TestClient
+
+    buf1 = io.BytesIO()
+    Image.new("RGB", (300, 300), color=(220, 40, 40)).save(buf1, format="JPEG")
+    jpg_bytes = buf1.getvalue()
+
+    buf2 = io.BytesIO()
+    Image.new("RGBA", (320, 240), color=(40, 120, 220, 255)).save(buf2, format="PNG")
+    png_bytes = buf2.getvalue()
+
+    fake_result = image_service.PostImageResult(
+        images=[
+            image_service.ExtractedImage(url="https://cdn.example.com/1.jpg", ext="jpg"),
+            image_service.ExtractedImage(url="https://cdn.example.com/2.png", ext="png"),
+        ],
+        title="My Carousel Post",
+        author="tester",
+    )
+
+    monkeypatch.setattr(
+        image_service,
+        "extract_post_images",
+        lambda *args, **kwargs: fake_result,
+    )
+
+    def fake_fetch_bytes(img, extra_headers=None, max_bytes=50 * 1024 * 1024):
+        if img.url.endswith("1.jpg"):
+            return jpg_bytes, "jpg", "image/jpeg"
+        return png_bytes, "png", "image/png"
+
+    monkeypatch.setattr(image_service, "_fetch_verified_image_bytes", fake_fetch_bytes)
+    monkeypatch.setattr(image_service, "_IMAGE_PREVIEW_CACHE_DIR", tmp_path / "img_cache")
+
+    tmp_single, path_single, name_single, mime_single = image_service.download_image_post_to_temp(
+        "https://www.instagram.com/p/Cabc123/", preset="image", index=1
+    )
+    try:
+        assert path_single.exists()
+        assert name_single == "My Carousel Post_02.png"
+        assert mime_single == "image/png"
+        assert path_single.read_bytes() == png_bytes
+    finally:
+        tmp_single.cleanup()
+
+    tmp_zip, path_zip, name_zip, mime_zip = image_service.download_image_post_to_temp(
+        "https://www.instagram.com/p/Cabc123/", preset="images_zip"
+    )
+    try:
+        assert path_zip.exists()
+        assert name_zip == "My Carousel Post-images.zip"
+        assert mime_zip == "application/zip"
+        with zipfile.ZipFile(path_zip, "r") as zf:
+            assert sorted(zf.namelist()) == [
+                "My Carousel Post_01.jpg",
+                "My Carousel Post_02.png",
+            ]
+    finally:
+        tmp_zip.cleanup()
+
+    preview_path, preview_mime = image_service.get_or_create_image_preview_file(
+        "https://www.instagram.com/p/Cabc123/", index=0
+    )
+    assert preview_path.exists()
+    assert preview_mime == "image/jpeg"
+
+    client = TestClient(app)
+    res_dl = client.get(
+        "/api/download",
+        params={"url": "https://www.instagram.com/p/Cabc123/", "preset": "images_zip"},
+    )
+    assert res_dl.status_code == 200
+    assert res_dl.headers["content-type"] == "application/zip"
+
+    res_prev = client.get(
+        "/api/preview",
+        params={"url": "https://www.instagram.com/p/Cabc123/", "index": 0},
+    )
+    assert res_prev.status_code == 200
+    assert res_prev.headers["content-type"] == "image/jpeg"
+
+    res_bad = client.get(
+        "/api/download",
+        params={"url": "https://www.instagram.com/p/Cabc123/", "preset": "image", "index": -1},
+    )
+    assert res_bad.status_code == 422
+
+
+def test_friendly_media_error_and_story_message(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    raw_story_err = (
+        "\x1b[0;31mERROR:\x1b[0m [instagram:story] 4056477183178021788: "
+        "You need to log in to access this content. Use --cookies-from-browser or --cookies "
+        "for the authentication. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ"
+    )
+    msg = media_service.friendly_media_error(
+        media_service.yt_dlp.utils.DownloadError(raw_story_err), context="inspect"
+    )
+    assert "\x1b" not in msg
+    assert "yt-dlp" not in msg
+    assert "https://" not in msg
+    assert "Instagram Stories require login" in msg
+
+    rate_msg = media_service.friendly_media_error(
+        media_service.yt_dlp.utils.DownloadError("HTTP Error 429: Too Many Requests"),
+        context="download",
+    )
+    assert "Too many requests" in rate_msg
+
+    class _NoCookiesSettings:
+        ytdlp_cookies_file = ""
+
+    monkeypatch.setattr(media_service, "get_settings", lambda: _NoCookiesSettings())
+    client = TestClient(app)
+    res_story = client.post(
+        "/api/inspect",
+        json={"url": "https://www.instagram.com/stories/someuser/4056477183178021788/"},
+    )
+    assert res_story.status_code == 400
+    assert "Instagram Stories require login" in res_story.json()["detail"]

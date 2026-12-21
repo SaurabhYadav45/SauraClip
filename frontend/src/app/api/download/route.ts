@@ -7,16 +7,21 @@ const BACKEND_URL = (process.env.BACKEND_URL || "http://127.0.0.1:8000").replace
 export async function GET(req: NextRequest) {
   const url = req.nextUrl.searchParams.get("url") || "";
   const preset = req.nextUrl.searchParams.get("preset") || "best";
+  const index = req.nextUrl.searchParams.get("index");
+
+  const upstreamUrl = new URL(`${BACKEND_URL}/api/download`);
+  upstreamUrl.searchParams.set("url", url);
+  upstreamUrl.searchParams.set("preset", preset);
+  if (index !== null && index !== "") {
+    upstreamUrl.searchParams.set("index", index);
+  }
 
   try {
-    const upstream = await fetch(
-      `${BACKEND_URL}/api/download?url=${encodeURIComponent(url)}&preset=${encodeURIComponent(preset)}`,
-      {
-        headers: {
-          "x-forwarded-for": req.headers.get("x-forwarded-for") || "127.0.0.1",
-        },
-      }
-    );
+    const upstream = await fetch(upstreamUrl.toString(), {
+      headers: {
+        "x-forwarded-for": req.headers.get("x-forwarded-for") || "127.0.0.1",
+      },
+    });
 
     if (!upstream.ok) {
       const errBody = await upstream.text();

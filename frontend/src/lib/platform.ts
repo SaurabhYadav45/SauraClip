@@ -16,13 +16,13 @@ export const PLATFORM_META: Record<
     placeholder: "https://www.youtube.com/shorts/...",
   },
   instagram: {
-    name: "Instagram Reels",
+    name: "Instagram Reels & Posts",
     shortName: "Instagram",
     badgeClass: "bg-pink-500/15 text-pink-300 border-pink-500/30",
-    placeholder: "https://www.instagram.com/reel/...",
+    placeholder: "https://www.instagram.com/p/... or /reel/...",
   },
   tiktok: {
-    name: "TikTok Videos",
+    name: "TikTok Videos & Photos",
     shortName: "TikTok",
     badgeClass: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
     placeholder: "https://www.tiktok.com/@username/video/...",

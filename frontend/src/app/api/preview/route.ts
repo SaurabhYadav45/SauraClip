@@ -6,6 +6,7 @@ const BACKEND_URL = (process.env.BACKEND_URL || "http://127.0.0.1:8000").replace
 
 export async function GET(req: NextRequest) {
   const url = req.nextUrl.searchParams.get("url") || "";
+  const index = req.nextUrl.searchParams.get("index");
   const upstreamHeaders: Record<string, string> = {
     "x-forwarded-for": req.headers.get("x-forwarded-for") || "127.0.0.1",
   };
@@ -14,11 +15,17 @@ export async function GET(req: NextRequest) {
     upstreamHeaders["range"] = range;
   }
 
+  const upstreamUrl = new URL(`${BACKEND_URL}/api/preview`);
+  upstreamUrl.searchParams.set("url", url);
+  if (index !== null && index !== "") {
+    upstreamUrl.searchParams.set("index", index);
+  }
+
   try {
-    const upstream = await fetch(
-      `${BACKEND_URL}/api/preview?url=${encodeURIComponent(url)}`,
-      { headers: upstreamHeaders, cache: "no-store" }
-    );
+    const upstream = await fetch(upstreamUrl.toString(), {
+      headers: upstreamHeaders,
+      cache: "no-store",
+    });
 
     if (!upstream.ok && upstream.status !== 206) {
       const errBody = await upstream.text();
