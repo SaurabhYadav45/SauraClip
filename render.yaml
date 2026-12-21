@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: sauraclip-api
+    runtime: docker
+    rootDir: ./backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: APP_NAME
+        value: SauraClip API
+      - key: CORS_ORIGINS
+        value: http://localhost:3000
+      - key: MAX_EXTRACT_DURATION_SECONDS
+        value: "240"
+      - key: RATE_LIMIT_REQUESTS_PER_MINUTE
+        value: "30"
+      - key: MAX_DOWNLOAD_SIZE_MB
+        value: "500"
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-6.1-terra
+      - key: OPENAI_TRANSCRIBE_MODEL
+        value: gpt-transcribe
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: DEEPSEEK_MODEL
+        value: deepseek-flash

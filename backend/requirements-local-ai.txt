@@ -1,0 +1,4 @@
+# Optional 100% offline AI engines (no API keys required)
+# Install with: pip install -r requirements-local-ai.txt
+rapidocr-onnxruntime>=1.4.0
+faster-whisper>=1.1.0

@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background-color: #07090e;
+  color: #f4f6fb;
+  min-height: 100vh;
+  overflow-x: hidden;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* Subtle ambient editorial mesh */
+.bg-mesh {
+  background-image:
+    radial-gradient(ellipse 65% 45% at 20% -5%, rgba(245, 158, 11, 0.14), transparent 65%),
+    radial-gradient(ellipse 60% 45% at 85% 5%, rgba(99, 102, 241, 0.16), transparent 65%),
+    radial-gradient(ellipse 50% 40% at 50% 100%, rgba(16, 185, 129, 0.06), transparent 70%);
+}
+
+.glass-panel {
+  background: rgba(16, 22, 34, 0.72);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.rtl-text {
+  direction: rtl;
+  text-align: right;
+  line-height: 2.1;
+}
