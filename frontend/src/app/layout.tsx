@@ -21,14 +21,12 @@ const mono = JetBrains_Mono({
 
 const devanagari = Noto_Sans_Devanagari({
   subsets: ["devanagari"],
-  weight: ["400", "500", "600", "700"],
   variable: "--font-devanagari",
   display: "swap",
 });
 
 const urdu = Noto_Nastaliq_Urdu({
   subsets: ["arabic"],
-  weight: ["400", "600", "700"],
   variable: "--font-urdu",
   display: "swap",
 });

@@ -14,8 +14,10 @@ from app.models import (
     Platform,
 )
 from app.services.extract_service import _redact_secrets, detect_engines, extract_text_from_video
+from app.services.image_service import get_or_create_image_preview_file
 from app.services.media_service import (
     download_media_to_temp,
+    friendly_media_error,
     get_ffmpeg_path,
     get_or_create_preview_file,
     inspect_video,
@@ -73,10 +75,12 @@ async def inspect_endpoint(payload: InspectRequest, request: Request) -> Inspect
     except yt_dlp.utils.DownloadError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"Unable to fetch video info. The post may be private, age-restricted, or temporarily rate-limited. ({exc})",
+            detail=friendly_media_error(exc, context="inspect"),
         ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Inspection error: {exc}") from exc
+        raise HTTPException(
+            status_code=500, detail=friendly_media_error(exc, context="inspect")
+        ) from exc
 
 
 @app.get("/api/download")
@@ -84,22 +88,28 @@ async def download_endpoint(
     request: Request,
     background_tasks: BackgroundTasks,
     url: str = Query(..., min_length=8, max_length=2048),
-    preset: str = Query("best", pattern="^(best|2160|1440|1080|720|540|480|360|320|240|mp3|m4a)$"),
+    preset: str = Query(
+        "best",
+        pattern="^(best|2160|1440|1080|720|540|480|360|320|240|mp3|m4a|image|images_zip)$",
+    ),
+    index: int = Query(0, ge=0, le=50),
 ) -> FileResponse:
     rate_limiter.check(request)
     try:
         tmp_dir, file_path, download_name, mime_type = await anyio.to_thread.run_sync(
-            download_media_to_temp, url, preset
+            download_media_to_temp, url, preset, index
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except yt_dlp.utils.DownloadError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"Could not download this media. It may be private or blocked by the platform. ({exc})",
+            detail=friendly_media_error(exc, context="download"),
         ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Download failed: {exc}") from exc
+        raise HTTPException(
+            status_code=500, detail=friendly_media_error(exc, context="download")
+        ) from exc
 
     background_tasks.add_task(tmp_dir.cleanup)
     return FileResponse(
@@ -113,22 +123,30 @@ async def download_endpoint(
 async def preview_endpoint(
     request: Request,
     url: str = Query(..., min_length=8, max_length=2048),
+    index: int | None = Query(None, ge=0, le=50),
 ) -> FileResponse:
     if not request.headers.get("range"):
         rate_limiter.check(request)
     try:
-        file_path, mime_type = await anyio.to_thread.run_sync(
-            get_or_create_preview_file, url
-        )
+        if index is not None:
+            file_path, mime_type = await anyio.to_thread.run_sync(
+                get_or_create_image_preview_file, url, index
+            )
+        else:
+            file_path, mime_type = await anyio.to_thread.run_sync(
+                get_or_create_preview_file, url
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except yt_dlp.utils.DownloadError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"Could not load inline video preview. ({exc})",
+            detail=friendly_media_error(exc, context="preview"),
         ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Preview failed: {exc}") from exc
+        raise HTTPException(
+            status_code=500, detail=friendly_media_error(exc, context="preview")
+        ) from exc
 
     return FileResponse(
         path=str(file_path),
@@ -150,7 +168,7 @@ async def extract_text_endpoint(
     except yt_dlp.utils.DownloadError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"Could not access this video for text extraction. ({exc})",
+            detail=friendly_media_error(exc, context="extract"),
         ) from exc
     except Exception as exc:
         raise HTTPException(

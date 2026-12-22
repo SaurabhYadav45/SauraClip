@@ -32,6 +32,12 @@ class InspectRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
 
 
+class MediaType(str, Enum):
+    VIDEO = "video"
+    IMAGE = "image"
+    CAROUSEL = "carousel"
+
+
 class MediaFormat(BaseModel):
     format_id: str
     label: str
@@ -43,6 +49,16 @@ class MediaFormat(BaseModel):
     has_audio: bool = True
 
 
+class ImageMediaItem(BaseModel):
+    index: int
+    url: str
+    label: str
+    ext: str = "jpg"
+    width: Optional[int] = None
+    height: Optional[int] = None
+    filesize_mb: Optional[float] = None
+
+
 class InspectResponse(BaseModel):
     platform: Platform
     url: str
@@ -52,6 +68,8 @@ class InspectResponse(BaseModel):
     duration_seconds: Optional[float] = None
     thumbnail: Optional[str] = None
     is_short_form: bool = False
+    media_type: MediaType = MediaType.VIDEO
+    images: list[ImageMediaItem] = []
     formats: list[MediaFormat] = []
 
 

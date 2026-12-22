@@ -1,6 +1,5 @@
 import concurrent.futures
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -8,7 +7,6 @@ import tempfile
 import threading
 import time
 import urllib.request
-from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -17,10 +15,54 @@ import yt_dlp
 from PIL import Image
 
 from app.config import get_settings
-from app.models import InspectResponse, MediaFormat, Platform
+from app.models import ImageMediaItem, InspectResponse, MediaFormat, MediaType, Platform
+from app.services.image_service import (  # noqa: F401
+    _IGNORED_IMAGE_TOKENS,
+    _MetaTagParser,
+    _best_thumbnail_url,
+    _extract_tiktok_slideshow_images,
+    _extract_ydl_image_urls,
+    _fetch_html_post_media,
+    _fetch_twitter_post_media,
+    _is_usable_image_url,
+    download_image_post_to_temp,
+    extract_post_images,
+    get_or_create_image_preview_file,
+)
 from app.services.url_validator import looks_like_short_form, validate_and_detect_platform
 
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9\u0900-\u097F\u0600-\u06FF._ -]+")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def friendly_media_error(exc: Exception, context: str = "inspect") -> str:
+    """Convert raw yt-dlp/network exceptions into short, non-technical messages."""
+    raw = _ANSI_ESCAPE_RE.sub("", str(exc)).lower()
+
+    if "instagram:story" in raw or "/stories/" in raw:
+        return "Instagram Stories require login and aren't supported. Try a public post or Reel link."
+    if "not a bot" in raw or ("confirm your age" in raw and "youtube" in raw):
+        return "This video requires sign-in verification on YouTube right now. Please try again later."
+    if any(tok in raw for tok in ("need to log in", "login required", "use --cookies", "registered users")):
+        return "This post requires login to view, so it can't be downloaded."
+    if any(tok in raw for tok in ("age-restricted", "age restricted", "inappropriate for some users")):
+        return "This post is age-restricted and can't be accessed without login."
+    if any(tok in raw for tok in ("private", "unavailable", "does not exist", "been deleted", "removed", "http error 404")):
+        return "This post is private, deleted, or unavailable."
+    if any(tok in raw for tok in ("429", "too many requests", "rate-limit", "rate limit")):
+        return "Too many requests right now. Please wait a moment and try again."
+    if any(tok in raw for tok in ("timed out", "timeout", "name or service not known", "getaddrinfo", "connection reset")):
+        return "Could not connect to the platform right now. Please try again."
+    if any(tok in raw for tok in ("unsupported url", "no video formats", "there is no video")):
+        return "No downloadable video or image was found at this link. Make sure the post is public."
+
+    if context == "download":
+        return "Could not download this media. Make sure the post is public and try again."
+    if context == "preview":
+        return "Could not load inline preview. You can still try downloading directly."
+    if context == "extract":
+        return "Could not access this post for text extraction. Make sure the link is public."
+    return "Could not load this post. Make sure the link is public and try again."
 
 
 def get_ffmpeg_path() -> str | None:
@@ -51,6 +93,7 @@ def _base_ydl_opts() -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "noplaylist": True,
         "socket_timeout": 20,
         "retries": 2,
@@ -439,10 +482,10 @@ def _build_presets(
             )
         )
 
-    if not matched_best_tier:
+    if not matched_best_tier and best_video is not None:
         fps_val = (
             int(best_video["fps"])
-            if best_video and isinstance(best_video.get("fps"), (int, float))
+            if isinstance(best_video.get("fps"), (int, float))
             else None
         )
         presets.insert(
@@ -458,6 +501,9 @@ def _build_presets(
                 has_audio=True,
             ),
         )
+
+    if best_video is None and best_m4a is None and best_any_audio is None:
+        return presets, duration_s
 
     m4a_bytes = _estimate_size_bytes(best_m4a, duration_s) if best_m4a else None
     if has_ffmpeg:
@@ -548,38 +594,116 @@ def _make_format_selector(
 
 def inspect_video(raw_url: str) -> InspectResponse:
     url, platform = validate_and_detect_platform(raw_url)
+    settings = get_settings()
+    if platform == Platform.INSTAGRAM and "/stories/" in url.lower():
+        if not (settings.ytdlp_cookies_file and os.path.exists(settings.ytdlp_cookies_file)):
+            raise ValueError(
+                "Instagram Stories require login and aren't supported. Try a public post or Reel link."
+            )
     opts = _base_ydl_opts()
     opts["skip_download"] = True
+    opts["ignore_no_formats_error"] = True
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info: dict[str, Any] = {}
+    ydl_error: Exception | None = None
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            extracted = ydl.extract_info(url, download=False)
+            if isinstance(extracted, dict):
+                info = extracted
+    except yt_dlp.utils.DownloadError as exc:
+        ydl_error = exc
 
-    if not info:
-        raise ValueError("Could not retrieve video information from this link.")
-
-    if "entries" in info and info["entries"]:
-        info = next((e for e in info["entries"] if e), None) or info
-
+    raw_entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+    primary_info = raw_entries[0] if raw_entries else info
+    has_video = _entry_has_video_format(info) or any(
+        _entry_has_video_format(e) for e in raw_entries
+    )
     has_ffmpeg = get_ffmpeg_path() is not None
-    formats, duration_s = _build_presets(info, has_ffmpeg)
+
+    if not has_video:
+        img_result = extract_post_images(
+            url,
+            platform=platform,
+            ydl_info=info or None,
+            hydrate_sizes=True,
+        )
+        if img_result.images:
+            audio_presets: list[MediaFormat] = []
+            if primary_info.get("formats"):
+                built_presets, _ = _build_presets(primary_info, has_ffmpeg)
+                audio_presets = [f for f in built_presets if f.kind == "audio"]
+
+            total_images = len(img_result.images)
+            image_items = [
+                ImageMediaItem(
+                    index=idx,
+                    url=img.url,
+                    label=f"Photo {idx + 1}" if total_images > 1 else "Original Image",
+                    ext=img.ext,
+                    width=img.width,
+                    height=img.height,
+                    filesize_mb=_bytes_to_mb(img.filesize_bytes),
+                )
+                for idx, img in enumerate(img_result.images)
+            ]
+            fallback_title = (
+                img_result.title
+                or primary_info.get("title")
+                or f"{platform.value.title()} Post"
+            )
+            fallback_author = (
+                img_result.author
+                or primary_info.get("uploader")
+                or primary_info.get("channel")
+                or primary_info.get("uploader_id")
+            )
+            return InspectResponse(
+                platform=platform,
+                url=url,
+                id=str(img_result.post_id or primary_info.get("id") or "post"),
+                title=str(fallback_title),
+                author=fallback_author,
+                duration_seconds=None,
+                thumbnail=image_items[0].url,
+                is_short_form=False,
+                media_type=MediaType.CAROUSEL if total_images > 1 else MediaType.IMAGE,
+                images=image_items,
+                formats=audio_presets,
+            )
+
+        if ydl_error is not None:
+            raise ydl_error
+        raise ValueError("Could not retrieve video or image information from this link.")
+
+    formats, duration_s = _build_presets(primary_info, has_ffmpeg)
 
     return InspectResponse(
         platform=platform,
         url=url,
-        id=str(info.get("id") or "video"),
-        title=str(info.get("title") or f"{platform.value.title()} Video"),
-        author=info.get("uploader") or info.get("channel") or info.get("uploader_id"),
+        id=str(primary_info.get("id") or "video"),
+        title=str(primary_info.get("title") or f"{platform.value.title()} Video"),
+        author=(
+            primary_info.get("uploader")
+            or primary_info.get("channel")
+            or primary_info.get("uploader_id")
+        ),
         duration_seconds=duration_s,
-        thumbnail=info.get("thumbnail"),
+        thumbnail=primary_info.get("thumbnail"),
         is_short_form=looks_like_short_form(url, duration_s),
+        media_type=MediaType.VIDEO,
+        images=[],
         formats=formats,
     )
 
 
 def download_media_to_temp(
-    raw_url: str, preset: str = "best"
+    raw_url: str, preset: str = "best", index: int = 0
 ) -> tuple[tempfile.TemporaryDirectory[str], Path, str, str]:
     """Download requested format preset into a temporary directory and return file metadata."""
+    if preset in ("image", "images_zip"):
+        return download_image_post_to_temp(raw_url, preset=preset, index=index)
+
     url, platform = validate_and_detect_platform(raw_url)
     ffmpeg_exe = get_ffmpeg_path()
     has_ffmpeg = ffmpeg_exe is not None
@@ -634,192 +758,6 @@ def download_media_to_temp(
     except Exception:
         tmp_dir.cleanup()
         raise
-
-
-_IGNORED_IMAGE_TOKENS = (
-    "favicon",
-    "rsrc.php",
-    "static.cdninstagram.com",
-    "abs.twimg.com",
-    "profile_images",
-    "default_profile",
-    ".svg",
-)
-
-
-class _MetaTagParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.images: list[str] = []
-        self.title: str = ""
-        self.description: str = ""
-        self.universal_json: str = ""
-        self._in_universal_script = False
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if tag.lower() == "meta":
-            key = (attr_map.get("property") or attr_map.get("name") or "").lower()
-            content = attr_map.get("content", "").strip()
-            if not content:
-                return
-            if key in ("og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"):
-                self.images.append(content)
-            elif key in ("og:title", "twitter:title") and not self.title:
-                self.title = content
-            elif key in ("og:description", "twitter:description", "description") and not self.description:
-                self.description = content
-        elif tag.lower() == "script" and attr_map.get("id") == "__UNIVERSAL_DATA_FOR_REHYDRATION__":
-            self._in_universal_script = True
-
-    def handle_data(self, data: str) -> None:
-        if self._in_universal_script:
-            self.universal_json += data
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script" and self._in_universal_script:
-            self._in_universal_script = False
-
-
-def _is_usable_image_url(url: str) -> bool:
-    if not url or not url.startswith(("http://", "https://")):
-        return False
-    lower = url.lower()
-    return not any(tok in lower for tok in _IGNORED_IMAGE_TOKENS)
-
-
-def _best_thumbnail_url(entry: dict[str, Any]) -> str | None:
-    thumbs = entry.get("thumbnails")
-    if isinstance(thumbs, list) and thumbs:
-        best_url: str | None = None
-        best_score = -1
-        for item in thumbs:
-            if not isinstance(item, dict):
-                continue
-            u = str(item.get("url") or "")
-            if not _is_usable_image_url(u):
-                continue
-            w = item.get("width") if isinstance(item.get("width"), int) else 0
-            h = item.get("height") if isinstance(item.get("height"), int) else 0
-            pref = item.get("preference") if isinstance(item.get("preference"), int) else 0
-            score = (w * h) if (w > 0 and h > 0) else (10_000 + pref)
-            if score >= best_score:
-                best_score = score
-                best_url = u
-        if best_url:
-            return best_url
-    thumb = str(entry.get("thumbnail") or "")
-    return thumb if _is_usable_image_url(thumb) else None
-
-
-def _extract_ydl_image_urls(info: dict[str, Any]) -> list[str]:
-    urls: list[str] = []
-    seen: set[str] = set()
-    entries = info.get("entries")
-    items = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) and entries else [info]
-    for item in items:
-        u = _best_thumbnail_url(item)
-        if u and u not in seen:
-            seen.add(u)
-            urls.append(u)
-    return urls
-
-
-def _extract_tiktok_slideshow_images(universal_json: str) -> list[str]:
-    if not universal_json.strip():
-        return []
-    try:
-        data = json.loads(universal_json)
-        default_scope = data.get("__DEFAULT_SCOPE__") or {}
-        video_detail = default_scope.get("webapp.video-detail") or {}
-        item_struct = (video_detail.get("itemInfo") or {}).get("itemStruct") or {}
-        image_post = item_struct.get("imagePost") or {}
-        images = image_post.get("images") or []
-        urls: list[str] = []
-        for img_item in images:
-            url_list = ((img_item or {}).get("imageURL") or {}).get("urlList") or []
-            for candidate in url_list:
-                if isinstance(candidate, str) and _is_usable_image_url(candidate):
-                    urls.append(candidate)
-                    break
-        return urls
-    except Exception:
-        return []
-
-
-def _fetch_twitter_post_media(url: str) -> tuple[list[str], dict[str, Any]]:
-    match = re.search(r"/status/(\d+)", url)
-    if not match:
-        return [], {}
-    tweet_id = match.group(1)
-    api_url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&lang=en&token=a"
-    headers = dict(_base_ydl_opts().get("http_headers") or {})
-    headers["Accept"] = "application/json"
-    req = urllib.request.Request(api_url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except Exception:
-        return [], {}
-
-    urls: list[str] = []
-    seen: set[str] = set()
-    for photo in payload.get("photos") or []:
-        u = str((photo or {}).get("url") or "")
-        if _is_usable_image_url(u) and u not in seen:
-            seen.add(u)
-            urls.append(u)
-    for media in payload.get("mediaDetails") or []:
-        if (media or {}).get("type") == "photo":
-            u = str((media or {}).get("media_url_https") or "")
-            if _is_usable_image_url(u) and u not in seen:
-                seen.add(u)
-                urls.append(u)
-
-    user = payload.get("user") or {}
-    author = user.get("name") or user.get("screen_name")
-    text = str(payload.get("text") or "").strip()
-    meta: dict[str, Any] = {}
-    if text:
-        meta["description"] = text
-        meta["title"] = text[:80]
-    elif author:
-        meta["title"] = f"Post by {author}"
-    if author:
-        meta["uploader"] = author
-    return urls, meta
-
-
-def _fetch_html_post_media(url: str, platform: Platform) -> tuple[list[str], dict[str, Any]]:
-    headers = dict(_base_ydl_opts().get("http_headers") or {})
-    headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-    headers["Accept-Language"] = "en-US,en;q=0.9"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            html_text = resp.read(1_500_000).decode("utf-8", errors="ignore")
-    except Exception:
-        return [], {}
-
-    parser = _MetaTagParser()
-    try:
-        parser.feed(html_text)
-    except Exception:
-        pass
-
-    urls: list[str] = []
-    if platform == Platform.TIKTOK and parser.universal_json:
-        urls.extend(_extract_tiktok_slideshow_images(parser.universal_json))
-    for img_url in parser.images:
-        if _is_usable_image_url(img_url) and img_url not in urls:
-            urls.append(img_url)
-
-    meta: dict[str, Any] = {}
-    if parser.title:
-        meta["title"] = parser.title
-    if parser.description:
-        meta["description"] = parser.description
-    return urls, meta
 
 
 def _download_images(
@@ -1000,17 +938,20 @@ def download_for_extraction(
         video_path and video_path.suffix.lower() in {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav"}
     )
     if (not has_video and video_path is None) or is_audio_only_file or len(raw_entries) > 1:
-        candidate_urls = _extract_ydl_image_urls(info)
-        if not candidate_urls and platform == Platform.TWITTER:
-            tw_urls, tw_meta = _fetch_twitter_post_media(url)
-            candidate_urls.extend(tw_urls)
-            for k, v in tw_meta.items():
-                merged_info.setdefault(k, v)
-        if not candidate_urls:
-            html_urls, html_meta = _fetch_html_post_media(url, platform)
-            candidate_urls.extend(html_urls)
-            for k, v in html_meta.items():
-                merged_info.setdefault(k, v)
+        img_result = extract_post_images(
+            url,
+            platform=platform,
+            ydl_info=info or None,
+            hydrate_sizes=False,
+            use_cache=False,
+        )
+        candidate_urls = [img.url for img in img_result.images]
+        if img_result.title:
+            merged_info.setdefault("title", img_result.title)
+        if img_result.author:
+            merged_info.setdefault("uploader", img_result.author)
+        if img_result.description:
+            merged_info.setdefault("description", img_result.description)
 
         info_headers = (
             {
